@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# ============================================================
+# agentbus — file-based inter-agent communication protocol
+# Works with any agent that can read/write files.
+# ============================================================
+
+set -euo pipefail
+
+AGENTBUS_VERSION="1.0.0"
+
+AGENTS_DIR="${AGENTBUS_DIR:-$(cd "$(dirname "$0")" && pwd)}"
+BUS_SCRIPT="$(cd "$(dirname "$0")" && pwd)/bus"
+LIB_DIR="$(cd "$(dirname "$0")" && pwd)/lib"
+REGISTRY_DIR="$AGENTS_DIR/registry"
+TASKS_DIR="$AGENTS_DIR/tasks"
+MAILBOX_DIR="$AGENTS_DIR/mailbox"
+LOCKS_DIR="$AGENTS_DIR/locks"
+LOG_FILE="$AGENTS_DIR/log/events.jsonl"
+PID_FILE="$AGENTS_DIR/daemon.pid"
+
+mkdir -p "$REGISTRY_DIR" "$TASKS_DIR" "$MAILBOX_DIR" "$LOCKS_DIR" "$(dirname "$LOG_FILE")"
+
+# Load modules
+source "$LIB_DIR/core.sh"
+source "$LIB_DIR/agent.sh"
+source "$LIB_DIR/task.sh"
+source "$LIB_DIR/msg.sh"
+source "$LIB_DIR/daemon.sh"
+source "$LIB_DIR/gc.sh"
+source "$LIB_DIR/setup.sh"
+
+# ============================================================
+# Help
+# ============================================================
+
+cmd_help() {
+  cat <<'HELPEOF'
+agentbus — file-based inter-agent communication protocol
+
+Usage: agentbus <command> [args...]
+
+Agent Commands:
+  join <id> [--role <r>] [--runtime <r>] [--pane <tmux-pane>]
+                                            Register agent. --pane sets tmux target
+                                            for real-time wake-up via send-keys.
+  leave <id>                                Deregister an agent
+  heartbeat <id>                            Update heartbeat once
+  alive <id> [--interval <s>]              Background heartbeat loop (default 30s)
+  who                                       Show who's online/stale/offline
+  status                                    Show all agents and tasks
+
+Task Commands:
+  task create <subject> [--by <id>] [--desc <d>] [--blocked-by <json>]
+  task claim <task_id> <agent_id>           Claim a task (atomic)
+  task done <task_id> [--note <n>]          Complete a task
+  task list                                 List all tasks
+
+Message Commands:
+  msg <target_id> <body> [--from <id>] [--type <t>]
+  inbox <agent_id> [--unread]               Check inbox
+  read <agent_id>                           Mark all messages as read
+
+Daemon & Notifications:
+  daemon-start [--log <path>]              Start daemon in background
+  daemon-stop                              Stop running daemon
+  daemon-status                            Check if daemon is running
+  listen <agent_id>                         Watch inbox (foreground, inotifywait)
+  notify-daemon                             Watch all mailboxes (run once for team)
+  poll <agent_id>                           Non-blocking check for new notifications
+
+File Coordination:
+  watch <agent_id> <filepath>               Declare file being edited
+  unwatch <filepath>                        Release file watch
+
+Setup & Maintenance:
+  init [<dir>]                             Initialize agentbus in a project (default: .agents)
+  doctor                                   Check system health
+  gc [agents|messages|tasks|locks|notify|log|all] [--dry-run] [--days <N>]
+                                            Clean up stale state (default: all, 7 days)
+  version                                  Show version
+
+All state lives in the agentbus directory — JSON files on disk.
+The notify-daemon delivers messages to agent terminals in real time.
+HELPEOF
+}
+
+# ============================================================
+# Dispatch
+# ============================================================
+
+cmd="${1:-help}"
+shift || true
+check_deps "$cmd"
+
+case "$cmd" in
+  join)       cmd_join "$@" ;;
+  leave)      cmd_leave "$@" ;;
+  heartbeat)  cmd_heartbeat "$@" ;;
+  alive)      cmd_alive "$@" ;;
+  who)        cmd_who ;;
+  status)     cmd_status ;;
+  task)
+    subcmd="${1:-list}"; shift || true
+    case "$subcmd" in
+      create) cmd_task_create "$@" ;;
+      claim)  cmd_task_claim "$@" ;;
+      done)   cmd_task_done "$@" ;;
+      list)   cmd_task_list ;;
+      *) echo "Unknown task subcommand: $subcmd" >&2; exit 1 ;;
+    esac
+    ;;
+  msg)           cmd_msg "$@" ;;
+  inbox)         cmd_inbox "$@" ;;
+  read)          cmd_read_msgs "$@" ;;
+  listen)        cmd_listen "$@" ;;
+  notify-daemon) cmd_notify_daemon ;;
+  poll)          cmd_poll "$@" ;;
+  watch)         cmd_watch_file "$@" ;;
+  unwatch)       cmd_unwatch_file "$@" ;;
+  daemon-status) cmd_daemon_status ;;
+  daemon-start)  cmd_daemon_start "$@" ;;
+  daemon-stop)   cmd_daemon_stop ;;
+  gc)            cmd_gc "$@" ;;
+  init)          cmd_init "$@" ;;
+  doctor)        cmd_doctor ;;
+  version|--version|-V) echo "agentbus $AGENTBUS_VERSION" ;;
+  help|--help|-h) cmd_help ;;
+  *) echo "Unknown command: $cmd. Run 'agentbus help' for usage." >&2; exit 1 ;;
+esac

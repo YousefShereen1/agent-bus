@@ -1,0 +1,9 @@
+# Runtime state (created by `bus init`)
+registry/
+mailbox/
+tasks/
+locks/
+filelocks/
+plans/
+log/
+daemon.pid
