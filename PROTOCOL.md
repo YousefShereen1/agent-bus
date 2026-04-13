@@ -90,6 +90,7 @@ The daemon:
 1. Watches `mailbox/` with `inotifywait`
 2. On new message → looks up target agent's delivery config in `registry/`
 3. Injects the message into the target's terminal via `kitty @ send-text` + `kitty @ send-key enter` (or `tmux send-keys`)
+   - The injected wake-up prompt must stay single-line. Raw newlines in the preview body can leave text sitting in chat-TUI input boxes instead of submitting cleanly.
 
 **Verify it's running:**
 ```bash
