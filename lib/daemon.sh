@@ -1,19 +1,61 @@
 # daemon.sh — daemon lifecycle and notification commands
 
+_agentbus_daemon_pids() {
+  python3 - "$BUS_SCRIPT" <<'PY'
+import subprocess, sys
+needle = sys.argv[1] + " notify-daemon"
+out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, check=True).stdout.splitlines()
+for line in out:
+    line = line.strip()
+    if not line:
+        continue
+    pid, _, args = line.partition(' ')
+    args = args.strip()
+    if needle in args and 'pgrep -af' not in args and 'python3 - ' not in args:
+        print(pid)
+PY
+}
+
+_agentbus_inotify_pids() {
+  python3 - "$MAILBOX_DIR" <<'PY'
+import subprocess, sys
+needle = f"inotifywait -m -r -e create -e moved_to --format %w%f {sys.argv[1]}"
+out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, check=True).stdout.splitlines()
+for line in out:
+    line = line.strip()
+    if not line:
+        continue
+    pid, _, args = line.partition(' ')
+    args = args.strip()
+    if needle in args and 'pgrep -af' not in args and 'python3 - ' not in args:
+        print(pid)
+PY
+}
+
 cmd_daemon_status() {
-  if [ ! -f "$PID_FILE" ]; then
-    echo "stopped (no PID file)"
-    return 1
-  fi
-  local pid
-  pid=$(cat "$PID_FILE")
-  if kill -0 "$pid" 2>/dev/null; then
-    echo "running (PID $pid)"
+  local pids
+  pids=$(_agentbus_daemon_pids)
+  if [ -n "$pids" ]; then
+    local first_pid
+    first_pid=$(printf '%s\n' "$pids" | head -n 1)
+    printf '%s\n' "$first_pid" > "$PID_FILE"
+    local count
+    count=$(printf '%s\n' "$pids" | sed '/^$/d' | wc -l)
+    if [ "$count" -gt 1 ]; then
+      echo "running ($count daemons: $(printf '%s' "$pids" | tr '\n' ' ' | sed 's/ $//'))"
+    else
+      echo "running (PID $first_pid)"
+    fi
     return 0
-  else
+  fi
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid=$(cat "$PID_FILE")
     echo "dead (stale PID file for process $pid)"
     return 2
   fi
+  echo "stopped (no PID file)"
+  return 1
 }
 
 cmd_daemon_start() {
@@ -25,7 +67,16 @@ cmd_daemon_start() {
     esac
   done
 
-  # Check if already running
+  local existing_pids
+  existing_pids=$(_agentbus_daemon_pids)
+  if [ -n "$existing_pids" ]; then
+    local first_pid
+    first_pid=$(printf '%s\n' "$existing_pids" | head -n 1)
+    printf '%s\n' "$first_pid" > "$PID_FILE"
+    echo "Daemon already running (PID $first_pid)"
+    return 0
+  fi
+
   if [ -f "$PID_FILE" ]; then
     local existing_pid
     existing_pid=$(cat "$PID_FILE")
@@ -48,28 +99,29 @@ cmd_daemon_start() {
 }
 
 cmd_daemon_stop() {
-  if [ ! -f "$PID_FILE" ]; then
-    echo "No daemon PID file found"
+  local pids
+  pids=$(_agentbus_daemon_pids)
+  local inotify_pids
+  inotify_pids=$(_agentbus_inotify_pids)
+
+  if [ -z "$pids" ] && [ -z "$inotify_pids" ]; then
+    rm -f "$PID_FILE"
+    echo "No daemon processes found"
     return 1
   fi
-  local pid
-  pid=$(cat "$PID_FILE")
-  if kill -0 "$pid" 2>/dev/null; then
-    kill "$pid"
-    local waited=0
-    while kill -0 "$pid" 2>/dev/null && [ $waited -lt 3 ]; do
-      sleep 1
-      waited=$((waited + 1))
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -9 "$pid"
-    fi
-    rm -f "$PID_FILE"
-    echo "Daemon stopped (was PID $pid)"
-  else
-    rm -f "$PID_FILE"
-    echo "Daemon was not running (cleaned up stale PID file)"
+
+  if [ -n "$pids" ]; then
+    printf '%s\n' "$pids" | xargs -r kill 2>/dev/null || true
+    sleep 1
+    printf '%s\n' "$pids" | xargs -r kill -9 2>/dev/null || true
   fi
+  if [ -n "$inotify_pids" ]; then
+    printf '%s\n' "$inotify_pids" | xargs -r kill 2>/dev/null || true
+    sleep 1
+    printf '%s\n' "$inotify_pids" | xargs -r kill -9 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+  echo "Daemon stopped ($(printf '%s %s' "${pids:-}" "${inotify_pids:-}" | xargs))"
 }
 
 cmd_notify_daemon() {
@@ -98,6 +150,14 @@ cmd_notify_daemon() {
 
     python3 -c "
 import json, sys, os, subprocess
+
+def normalize_prompt_text(value):
+    if value is None:
+        return ''
+    # Terminal chat UIs are much more reliable when the injected wake-up prompt
+    # is a single line. Raw newlines can leave the text sitting in the input box
+    # instead of being submitted by the follow-up Enter key.
+    return ' '.join(str(value).replace('\r', ' ').replace('\n', ' ').split())
 
 filepath = sys.argv[1]
 reg_dir = sys.argv[2]
@@ -140,7 +200,8 @@ try:
     with open(reg_path) as rf:
         reg = json.load(rf)
 
-    short_body = body[:200] + '...' if len(body) > 200 else body
+    prompt_body = normalize_prompt_text(body)
+    short_body = prompt_body[:200] + '...' if len(prompt_body) > 200 else prompt_body
     prompt = f'[agentbus] New message from {sender} ({msg_type}): {short_body}'
 
     kitty_socket = reg.get('kitty_socket')
